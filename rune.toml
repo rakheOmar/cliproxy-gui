@@ -1,0 +1,4 @@
+[dev]
+patch = ["src/app/views/**/*.rs", "src/app/shell.rs", "src/ui/**/*.rs"]
+features = ["hot"]
+bin = "cliproxy-gui"
