@@ -3,7 +3,7 @@
 use rune::{El, col, row, text};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, Kit};
 
-use super::{Section, field, hint, page_title, text_row};
+use super::{Section, field, hint, json_editor, page_title};
 use crate::app::{OAuthStatus, State};
 use crate::jobs::Job;
 use crate::t;
@@ -39,17 +39,17 @@ pub fn oauth(s: &State, k: &Kit) -> El {
     }
     body = body.child(Section::new(t!("oauth.connect")).child(grid).build(k));
 
-    let (status, variant) = match &s.oauth.status {
-        OAuthStatus::Idle => (t!("oauth.idle").to_string(), BadgeVariant::Neutral),
-        OAuthStatus::Waiting => (t!("oauth.waiting").to_string(), BadgeVariant::Warning),
-        OAuthStatus::Done => (t!("oauth.done").to_string(), BadgeVariant::Success),
-        OAuthStatus::Failed(e) => (t!("oauth.failed", error = e), BadgeVariant::Danger),
+    let status = match &s.oauth.status {
+        OAuthStatus::Idle => Badge::new(t!("oauth.idle")).variant(BadgeVariant::Neutral).build(k),
+        OAuthStatus::Waiting => Badge::new(t!("oauth.waiting")).variant(BadgeVariant::Warning).build(k),
+        OAuthStatus::Done => Badge::new(t!("oauth.done")).variant(BadgeVariant::Success).build(k),
+        OAuthStatus::Failed(e) => text(t!("oauth.failed", error = e)).font(k.ty.ui).color(k.c.danger.fg).shrink().wrap_anywhere(),
     };
     let mut session = col()
         .key("oauth-session")
         .w_full()
         .gap(6.0)
-        .child(row().key("oauth-status").gap(12.0).center_y().child(Badge::new(status).variant(variant).build(k)))
+        .child(row().key("oauth-status").gap(12.0).center_y().child(status))
         .child(field(k, t!("oauth.provider"), s.oauth.provider.clone().unwrap_or_default()))
         .child(field(k, t!("oauth.state"), s.oauth.state.clone().unwrap_or_default()));
     if let Some(url) = &s.oauth.url {
@@ -62,7 +62,7 @@ pub fn oauth(s: &State, k: &Kit) -> El {
                 .gap(12.0)
                 .center_y()
                 .child(text(t!("oauth.deviceCode")).font(k.ty.small).color(k.c.text_faint))
-                .child(text(code.clone()).font(k.ty.mono).color(k.c.text_accent)),
+                .child(text(code.clone()).font(k.ty.mono).color(k.c.text_accent).shrink().wrap_anywhere().selectable(true)),
         );
     }
     if let Some(state) = s.oauth.state.clone().filter(|_| s.oauth.status == OAuthStatus::Waiting) {
@@ -95,7 +95,7 @@ fn vertex_card(s: &State, k: &Kit) -> El {
                 .key("vertex-import")
                 .w_full()
                 .gap(12.0)
-                .child(text_row(k, "vertex/json", t!("oauth.vertexJson"), &s.vertex_json, false, |s| &mut s.vertex_json))
+                .child(json_editor(k, "vertex/json", t!("oauth.vertexJson"), &s.vertex_json, |s| &mut s.vertex_json))
                 .child(
                     Button::new(t!("oauth.import"))
                         .variant(ButtonVariant::Submit)

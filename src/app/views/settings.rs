@@ -24,7 +24,7 @@ pub fn settings(s: &State, k: &Kit) -> El {
                     .gap(12.0)
                     .child(text_row(k, "url", t!("settings.url"), &s.url_edit, false, |s| &mut s.url_edit))
                     .child(text_row(k, "key", t!("settings.key"), &s.key_edit, true, |s| &mut s.key_edit))
-                    .child(hint(k, t!("settings.managementHint")))
+                    .child(hint(k, t!("settings.managementHint", url = s.settings.local_base())))
                     .child(
                         row()
                             .key("management-actions")
@@ -156,9 +156,9 @@ fn saved_profiles(s: &State, k: &Kit) -> El {
                 .w_full()
                 .gap(12.0)
                 .center_y()
-                .child(text(name).font(k.ty.ui).color(k.c.text_base))
-                .child(text(profile.base.clone()).font(k.ty.ui_compact).color(k.c.text_muted))
-                .child(rune::spacer())
+                .child(col().grow(1.0).min_w(0.0).gap(2.0)
+                    .child(text(name).font(k.ty.ui).color(k.c.text_base).wrap_anywhere())
+                    .child(text(profile.base.clone()).font(k.ty.ui_compact).color(k.c.text_muted).wrap_anywhere().selectable(true)))
                 .child(actions)
                 .child(
                     Button::new(t!("settings.delete"))
@@ -185,7 +185,10 @@ fn language(k: &Kit) -> El {
                     if let Some(index) = I18N.find_locale(&id) {
                         let mut settings = s.settings.clone();
                         settings.locale = Some(id.clone());
-                        if s.persist(settings) { I18N.set_locale(index); }
+                        if s.persist(settings) {
+                            I18N.set_locale(index);
+                            if let Some(tray) = &s.tray { tray.set_menu(crate::app::tray::menu()); }
+                        }
                     }
                 })
                 .build(k),

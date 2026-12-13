@@ -15,11 +15,9 @@ pub fn setup(handle: AppHandle<State>) -> Option<Tray> {
         TrayEvent::Menu(id) => match id.as_str() {
             "open" => h.open(),
             "hide" => h.hide(),
-            "start" => h.update(|s, tx| {
-                if !s.server.is_running() { s.toggle_server(tx); }
-            }),
+            "start" => h.update(|s, tx| s.set_server_running(true, tx)),
             "stop" => h.update(|s, tx| {
-                if s.server.is_running() { s.toggle_server(tx); }
+                if s.process == super::ProcessState::Running { s.set_server_running(false, tx); }
             }),
             "quit" => h.quit(),
             _ => {}
@@ -34,7 +32,7 @@ pub fn setup(handle: AppHandle<State>) -> Option<Tray> {
     }
 }
 
-fn menu() -> Vec<TrayItem> {
+pub(super) fn menu() -> Vec<TrayItem> {
     vec![
         TrayItem::action("open", t!("tray.open")),
         TrayItem::action("hide", t!("tray.hide")),

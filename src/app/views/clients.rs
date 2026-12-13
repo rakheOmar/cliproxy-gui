@@ -88,7 +88,7 @@ fn session_rows(s: &State, k: &Kit) -> El {
                         .key(format!("session/{}", session.id))
                         .w_full()
                         .gap(2.0)
-                        .child(text(title).font(k.ty.mono).color(k.c.text_base))
+                        .child(text(title).font(k.ty.mono).color(k.c.text_base).wrap_anywhere().selectable(true))
                         .child(text(session.cwd.clone()).font(k.ty.small).color(k.c.text_muted).truncate())
                         .child(text(preview).font(k.ty.small).color(k.c.text_faint).truncate()),
                 );
@@ -109,17 +109,19 @@ fn client_card(s: &State, k: &Kit, client: &ClientStatus) -> El {
     };
 
     let kind = client.kind.clone();
-    let base = s.client_base.text.clone();
-    let key = s.client_key.text.clone();
     let mut actions = row()
         .key(format!("client/{}", client.kind))
         .gap(8.0)
         .child(
             Button::new(t!("clients.configure"))
                 .variant(ButtonVariant::Submit)
-                .disabled(s.busy() || !client.installed)
+                .disabled(s.busy() || !client.installed || s.client_base.text.trim().is_empty() || s.client_key.text.trim().is_empty())
                 .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                    s.start(Job::ClientApply { kind: kind.clone(), base: base.clone(), key: key.clone() }, tx)
+                    s.start(Job::ClientApply {
+                        kind: kind.clone(),
+                        base: s.client_base.text.trim().into(),
+                        key: s.client_key.text.trim().into(),
+                    }, tx)
                 })
                 .build(k),
         );

@@ -21,13 +21,14 @@ pub fn wizard(s: &State, k: &Kit) -> El {
             row()
                 .key("wizard-body")
                 .w_full()
+                .flex_wrap()
                 .gap(18.0)
                 .child(step_list(step, k))
                 .child(
                     col()
                         .key("wizard-panel")
                         .grow(1.0)
-                        .min_w(0.0)
+                        .min_w(380.0)
                         .gap(12.0)
                         .child(step_card(s, step, k))
                         .child(nav_buttons(step, k)),
@@ -75,6 +76,7 @@ fn step_list(current: usize, k: &Kit) -> El {
                 )
                 .child(
                     text(title)
+                        .shrink().wrap()
                         .font(if is_current { k.ty.ui_medium } else { k.ty.ui })
                         .color(if is_current { k.c.text_base } else if done { k.c.text_muted } else { k.c.text_faint }),
                 ),
@@ -114,6 +116,7 @@ fn connect_step(s: &State, k: &Kit) -> El {
         .child(
             row()
                 .key("wizard-connect-actions")
+                .flex_wrap()
                 .gap(8.0)
                 .center_y()
                 .child(
@@ -157,7 +160,7 @@ fn server_step(s: &State, k: &Kit) -> El {
             Button::new(if running { t!("wizard.stopServer") } else { t!("wizard.startServer") })
                 .variant(if running { ButtonVariant::Danger } else { ButtonVariant::Submit })
                 .disabled(!running && !located)
-                .on_press(|s: &mut State, tx: &mut rune::Tx| s.toggle_server(tx))
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| s.set_server_running(!running, tx))
                 .build(k),
         )
 }
@@ -191,9 +194,10 @@ fn finish_step(s: &State, k: &Kit) -> El {
         .child(
             row()
                 .key("wizard-finish-connection")
+                .flex_wrap()
                 .gap(8.0)
                 .center_y()
-                .child(text(t!("wizard.summaryConnection")).font(k.ty.small).color(k.c.text_faint).w(140.0))
+                .child(text(t!("wizard.summaryConnection")).font(k.ty.small).color(k.c.text_faint).w(140.0).wrap())
                 .child(connection_badge(s, k)),
         )
         .child(hint(k, t!("wizard.finishHint")))
@@ -215,10 +219,11 @@ fn connection_badge(s: &State, k: &Kit) -> El {
     };
     row()
         .key("wizard-connection")
+        .shrink()
         .gap(8.0)
         .center_y()
         .child(Badge::new(label).variant(variant).build(k))
-        .child(text(detail).font(k.ty.small).color(k.c.text_muted))
+        .child(text(detail).font(k.ty.small).color(k.c.text_muted).shrink().wrap_anywhere())
 }
 
 /// Back / Next, disabled at the ends, with the step counter.

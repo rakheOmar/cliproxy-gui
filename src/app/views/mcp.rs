@@ -3,7 +3,7 @@
 use rune::{El, col, row};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, Kit};
 
-use super::{Section, empty, error_line, page_title, text_row};
+use super::{Section, empty, error_line, json_editor, page_title, text_row};
 use crate::app::{Load, State};
 use crate::jobs::Job;
 use crate::mcp::{Server, Skill};
@@ -64,8 +64,8 @@ fn server_row(k: &Kit, server: &Server, busy: bool) -> El {
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(2.0)
-                .child(rune::text(server.name.clone()).font(k.ty.body_medium).color(k.c.text_base))
-                .child(rune::text(format!("{} · {path}", server.host)).font(k.ty.small).color(k.c.text_muted).wrap())
+                .child(rune::text(server.name.clone()).font(k.ty.body_medium).color(k.c.text_base).wrap_anywhere())
+                .child(rune::text(format!("{} · {path}", server.host)).font(k.ty.small).color(k.c.text_muted).wrap_anywhere())
                 .child(rune::text(server.detail.clone()).font(k.ty.mono).color(k.c.text_faint).truncate()),
         )
         .child(
@@ -81,7 +81,7 @@ fn server_row(k: &Kit, server: &Server, busy: bool) -> El {
 
 /// The add-server form: pick a host file, name the server and paste its JSON entry.
 fn add_server(s: &State, k: &Kit) -> El {
-    let mut hosts = row().key("mcp-hosts").gap(6.0);
+    let mut hosts = row().key("mcp-hosts").gap(6.0).flex_wrap();
     for host in crate::mcp::HOSTS {
         let label = host.label.to_string();
         let selected = s.mcp_host == host.label;
@@ -98,8 +98,8 @@ fn add_server(s: &State, k: &Kit) -> El {
         .gap(10.0)
         .child(hosts)
         .child(text_row(k, "mcp-name", t!("mcp.serverName"), &s.mcp_name, false, |s: &mut State| &mut s.mcp_name))
-        .child(text_row(k, "mcp-json", t!("mcp.serverJson"), &s.mcp_json, false, |s: &mut State| &mut s.mcp_json))
-        .child(rune::text(t!("mcp.addHint")).font(k.ty.small).color(k.c.text_muted))
+        .child(json_editor(k, "mcp-json", t!("mcp.serverJson"), &s.mcp_json, |s| &mut s.mcp_json))
+        .child(rune::text(t!("mcp.addHint")).font(k.ty.small).color(k.c.text_muted).wrap())
         .child(
             row().key("mcp-add-action").gap(8.0).child(
                 Button::new(t!("mcp.addServer"))
@@ -148,7 +148,7 @@ fn skill_row(k: &Kit, skill: &Skill) -> El {
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(2.0)
-                .child(rune::text(skill.name.clone()).font(k.ty.body_medium).color(k.c.text_base))
+                .child(rune::text(skill.name.clone()).font(k.ty.body_medium).color(k.c.text_base).wrap_anywhere())
                 .child(rune::text(skill.path.display().to_string()).font(k.ty.mono).color(k.c.text_faint).truncate())
                 .child(rune::text(skill.description.clone()).font(k.ty.small).color(k.c.text_muted).wrap()),
         )

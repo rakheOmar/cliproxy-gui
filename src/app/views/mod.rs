@@ -15,7 +15,7 @@ mod usage;
 mod wizard;
 
 use rune::{El, ScrollSpec, TextEdit, col, row, text};
-use rune_kit::{Kit, TextInput};
+use rune_kit::{Kit, TextArea, TextInput};
 
 use crate::app::{Page, State};
 
@@ -50,8 +50,8 @@ impl Section {
     fn build(self, k: &Kit) -> El {
         let mut section = col().role("group").label(self.title.clone()).w_full().px(20.0).py(20.0)
             .radius(8.0).fill(k.c.layer_01).border(1.0, k.c.border_muted).gap(16.0)
-            .child(row().w_full().center_y().gap(12.0)
-                .child(text(self.title).font(k.ty.ui_medium).color(k.c.text_base).grow(1.0).min_w(0.0).wrap())
+            .child(row().w_full().center_y().gap(12.0).flex_wrap()
+                .child(text(self.title).font(k.ty.ui_medium).color(k.c.text_base).grow(1.0).min_w(110.0).wrap_anywhere())
                 .children(self.action));
         if let Some(description) = self.description {
             section = section.child(hint(k, description));
@@ -95,7 +95,7 @@ pub fn page(s: &State, k: &Kit) -> El {
 
 /// A muted line of body text.
 pub fn hint(k: &Kit, message: impl Into<String>) -> El {
-    text(message.into()).font(k.ty.ui.lh(18.0)).color(k.c.text_muted).shrink().min_w(0.0).wrap()
+    text(message.into()).font(k.ty.ui.lh(18.0)).color(k.c.text_muted).shrink().wrap_anywhere()
 }
 
 /// A short label + value row.
@@ -103,8 +103,8 @@ pub fn field(k: &Kit, label: &str, value: impl Into<String>) -> El {
     row()
         .key(format!("field/{label}"))
         .w_full().gap(16.0).py(5.0).center_y()
-        .child(text(label.to_string()).font(k.ty.ui).color(k.c.text_muted).w(180.0).wrap())
-        .child(text(value.into()).font(k.ty.ui_medium).color(k.c.text_base).min_w(0.0).shrink().wrap())
+        .child(text(label.to_string()).font(k.ty.ui).color(k.c.text_muted).w(180.0).wrap_anywhere())
+        .child(text(value.into()).font(k.ty.ui_medium).color(k.c.text_base).shrink().wrap_anywhere().selectable(true))
 }
 
 /// Renders a JSON value compactly for a detail row.
@@ -115,7 +115,7 @@ pub fn json_summary(value: &serde_json::Value) -> String {
 
 /// A page placeholder for when there is nothing to show.
 pub fn empty(k: &Kit, message: &str) -> El {
-    col().key("empty").w_full().py(24.0).center().child(text(message).font(k.ty.ui).color(k.c.text_muted))
+    col().key("empty").w_full().py(24.0).center().child(text(message).font(k.ty.ui).color(k.c.text_muted).wrap())
 }
 
 /// The page header line: a title and a description.
@@ -138,8 +138,16 @@ pub fn text_row(k: &Kit, key: &str, label: &str, edit: &TextEdit, secure: bool, 
         .w_full()
         .gap(12.0)
         .center_y()
-        .child(col().key("label").grow(1.0).min_w(0.0).child(text(label.to_string()).font(k.ty.ui_medium).color(k.c.text_base).wrap()))
+        .child(col().key("label").grow(1.0).min_w(104.0).child(text(label.to_string()).font(k.ty.ui_medium).color(k.c.text_base).wrap_anywhere()))
         .child(col().key("control").w(320.0).shrink().min_w(0.0).child(input.build(k)))
+}
+
+/// JSON documents keep their line breaks and scroll inside a bounded editor.
+fn json_editor(k: &Kit, key: &str, label: &str, edit: &TextEdit, on_edit: impl for<'a> Fn(&'a mut State) -> &'a mut TextEdit + 'static) -> El {
+    col().key(format!("row/{key}")).w_full().gap(8.0)
+        .child(text(label).font(k.ty.ui_medium).color(k.c.text_base).wrap())
+        .child(TextArea::new(edit).label(label).width(None).auto_grow(3, 8).wrap_anywhere()
+            .return_inserts_newline(true).on_edit(on_edit).build(k))
 }
 
 /// Renders a JSON object's entries as label/value rows (one level deep).
@@ -173,7 +181,7 @@ pub fn list_rows(k: &Kit, value: &serde_json::Value) -> El {
 /// A small error line, or nothing.
 pub fn error_line(k: &Kit, message: &Option<String>) -> El {
     match message {
-        Some(m) => text(m.clone()).font(k.ty.small).color(k.c.danger.fg),
+        Some(m) => text(m.clone()).font(k.ty.small).color(k.c.danger.fg).wrap_anywhere().selectable(true),
         None => rune::el().key("no-error").w(0.0),
     }
 }

@@ -140,8 +140,13 @@ pub struct State {
     pub process: ProcessState,
     pub server: ServerProcess,
     pub jobs: Jobs,
+    tray: Option<rune::tray::Tray>,
     /// Management endpoint that owns the current page data.
     data_target: Option<Target>,
+    /// Editing away and back still invalidates the outstanding request.
+    discard_remote: bool,
+    /// Do not immediately reconnect from Logs or Antigravity after stopping the local server.
+    polling_paused: bool,
 
     // Settings form fields.
     pub url_edit: TextEdit,
@@ -215,7 +220,10 @@ impl Default for State {
             process: ProcessState::NotLocated,
             server: ServerProcess::default(),
             jobs: Jobs::default(),
+            tray: None,
             data_target: None,
+            discard_remote: false,
+            polling_paused: false,
             url_edit: TextEdit::new("http://localhost:8317"),
             key_edit: TextEdit::default(),
             profile_name: TextEdit::new("local"),
@@ -274,15 +282,16 @@ impl Default for State {
 
 impl State {
     /// Builds the state from saved settings, locating the server binary.
-    pub fn load() -> Self {
-        let settings = Settings::load();
-        crate::i18n::init(settings.locale.as_deref());
-        let mut s = State { settings, ..State::default() };
+    fn load(settings: Settings, tray: Option<rune::tray::Tray>) -> Self {
+        let mut s = State { settings, tray, ..State::default() };
         s.port_edit = TextEdit::new(s.settings.port.to_string());
+        s.client_base = TextEdit::new(s.settings.local_base());
         if let Some(p) = s.settings.active_profile() {
             s.url_edit = TextEdit::new(p.base.clone());
             s.key_edit = TextEdit::new(p.key.clone());
             s.profile_name = TextEdit::new(p.name.clone());
+        } else {
+            s.url_edit = TextEdit::new(s.settings.local_base());
         }
         let binary = s
             .settings
@@ -320,11 +329,13 @@ impl State {
         let target = self.target();
         if !job.is_local() {
             self.sync_target(&target);
-            if target.base.is_empty() {
+            if target.base.is_empty() || target.key.is_empty() {
                 self.toast(t!("overview.notConnectedDetail"), true);
                 return;
             }
-            if !matches!(job, Job::AppVersion) && !matches!(self.connection, Connection::Connected { .. }) {
+            self.discard_remote = false;
+            self.polling_paused = false;
+            if matches!(job, Job::Ping) || (!matches!(job, Job::AppVersion) && !matches!(self.connection, Connection::Connected { .. })) {
                 self.connection = Connection::Connecting;
             }
             match &job {
@@ -337,7 +348,7 @@ impl State {
         tx.instant();
     }
 
-    /// Starts a config write and remembers which node was written.
+    /// Starts a config write against the selected node.
     pub fn write(&mut self, path: &str, op: WriteOp, tx: &mut rune::Tx) {
         self.start(Job::ConfigWrite { path: path.to_string(), op }, tx);
     }
@@ -346,6 +357,9 @@ impl State {
         if let Err(e) = settings.save() {
             self.toast(e.to_string(), true);
             return false;
+        }
+        if settings.port != self.settings.port && self.client_base.text == self.settings.local_base() {
+            self.client_base.replace_text(settings.local_base());
         }
         self.settings = settings;
         true
@@ -404,15 +418,17 @@ impl State {
         self.toast(t!("notice.removed", name = name), false);
     }
 
-    /// Starts or stops the local server (shared by the header button and the tray).
-    pub fn toggle_server(&mut self, tx: &mut rune::Tx) {
-        if self.server.is_running() {
+    /// Honor the requested action even if the child has exited since the last frame.
+    pub fn set_server_running(&mut self, running: bool, tx: &mut rune::Tx) {
+        if !running {
             self.server.stop();
+            self.server_stopped();
             self.process = ProcessState::Stopped;
             self.toast(t!("header.serverStopped"), false);
         } else {
             match self.server.start(self.binary_edit.text.trim()) {
                 Ok(()) => {
+                    self.polling_paused = false;
                     self.process = ProcessState::Running;
                     self.toast(t!("header.serverRunning"), false);
                 }
@@ -425,7 +441,11 @@ impl State {
     /// Folds a finished job's outcome into the state.
     pub fn apply(&mut self, outcome: Outcome, tx: &mut rune::Tx) {
         let Outcome { job, result, target } = outcome;
-        if !job.is_local() && target != self.target() { return; }
+        if !job.is_local() && (self.discard_remote || target != self.target()) {
+            // A completed queue read has already appended to local history, even after a switch.
+            if result.is_ok() && matches!(job, Job::UsageQueue(_) | Job::UsageFetch(_)) { self.usage = Load::Idle; }
+            return;
+        }
         // Space polls from completion so slow servers still leave time for user actions.
         match &job {
             Job::Logs { .. } => self.last_log_poll = tx.clock(),
@@ -451,11 +471,14 @@ impl State {
                     Job::RequestLog(_) => self.request_log = Load::Failed(message.clone()),
                     Job::ModelDefinitions(_) => self.model_definitions = Load::Failed(message.clone()),
                     Job::ApiCall(_) => self.api_call_result = Load::Failed(message.clone()),
-                    Job::Credentials => self.credentials = Load::Failed(message.clone()),
+                    Job::Credentials => {
+                        self.credential_models = Load::Idle;
+                        self.credentials = Load::Failed(message.clone());
+                    }
                     Job::CredentialModels(_) => self.credential_models = Load::Failed(message.clone()),
                     Job::UsageQueue(_) => self.usage_queue = Load::Failed(message.clone()),
                     Job::UsageApiKeys => self.usage_api_keys = Load::Failed(message.clone()),
-                    Job::UsageFetch(_) | Job::UsageHistory | Job::UsageClear => self.usage = Load::Failed(message.clone()),
+                    Job::UsageHistory => self.usage = Load::Failed(message.clone()),
                     Job::Plugins => self.plugins = Load::Failed(message.clone()),
                     Job::PluginStore => self.plugin_store = Load::Failed(message.clone()),
                     Job::PluginQuota { .. } | Job::PluginQuotaClear { .. } => {
@@ -463,12 +486,10 @@ impl State {
                     }
                     Job::ClientsDetect => self.clients = Load::Failed(message.clone()),
                     Job::SessionsDetect => self.codex_sessions = Load::Failed(message.clone()),
-                    Job::ClientApply { .. } | Job::ClientRestore(_) => self.clients = Load::Failed(message.clone()),
                     Job::McpDetect => {
                         self.mcp_servers = Load::Failed(message.clone());
                         self.skills = Load::Failed(message.clone());
                     }
-                    Job::McpRemove { .. } => self.mcp_servers = Load::Failed(message.clone()),
                     Job::AppVersion => self.app_latest = Load::Failed(message.clone()),
                     Job::UpdateCheck => self.update_release = Load::Failed(message.clone()),
                     Job::UpdateDownload(_) => self.update_download = Load::Failed(message.clone()),
@@ -521,7 +542,10 @@ impl State {
             Job::RequestLog(id) => self.request_log = Load::Ready((id, value)),
             Job::ModelDefinitions(channel) => self.model_definitions = Load::Ready((channel, value)),
             Job::ApiCall(_) => self.api_call_result = Load::Ready(value),
-            Job::Credentials => self.credentials = Load::Ready(value),
+            Job::Credentials => {
+                self.credential_models = Load::Idle;
+                self.credentials = Load::Ready(value);
+            }
             Job::CredentialStatus { .. } | Job::CredentialRefresh(_) | Job::CooldownReset(_) | Job::OauthImportVertex(_) => {
                 self.credential_models = Load::Idle;
                 self.toast(t!("notice.updated"), false);
@@ -565,6 +589,7 @@ impl State {
             }
             Job::UsageApiKeys => self.usage_api_keys = Load::Ready(value),
             Job::UsageFetch(_) | Job::UsageHistory | Job::UsageClear => {
+                if !matches!(job, Job::UsageHistory) { self.usage_queue = Load::Idle; }
                 let events: Vec<crate::usage::UsageEvent> = serde_json::from_value(value).unwrap_or_default();
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
                 self.usage = Load::Ready(crate::usage::summarize(&events, now));
@@ -605,9 +630,11 @@ impl State {
                 self.toast(t!("notice.removed", name = name), false);
                 self.start(Job::McpDetect, tx);
             }
-            Job::McpAdd { .. } => {
+            Job::McpAdd { host, name, .. } => {
                 self.toast(t!("notice.updated"), false);
-                self.mcp_name = TextEdit::default();
+                if self.mcp_host == host && self.mcp_name.text.trim() == name {
+                    self.mcp_name = TextEdit::default();
+                }
                 self.start(Job::McpDetect, tx);
             }
             Job::AppVersion => {
@@ -637,17 +664,18 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 
 /// Builds and runs the app.
 pub fn run() {
-    // Tests and scenes build states without `State::load`, so the translator starts here too.
-    crate::i18n::init(Settings::load().locale.as_deref());
+    let settings = Settings::load();
+    crate::i18n::init(settings.locale.as_deref());
     let spec = rune::AppSpec::<State> {
         title: "CLIProxy",
         size: (1120.0, 760.0),
         min_size: Some((820.0, 540.0)),
-        init: State::load,
+        init: State::default,
         view,
         scenes: &[
             ("overview", |s| s.page = Page::Overview),
             ("providers", |s| s.page = Page::Providers),
+            ("keys", |s| s.page = Page::Keys),
             ("usage", |s| s.page = Page::Usage),
             ("credentials", |s| s.page = Page::Credentials),
             ("antigravity", |s| {
@@ -748,15 +776,14 @@ pub fn run() {
         poll: Some(poll),
         on_key: None,
     };
-    let app = rune::App::new(spec);
+    let app = rune::App::new(spec).color_scheme(settings.color_scheme());
     let tray = if rune::tooling::is_headless() { None } else { tray::setup(app.handle()) };
     let app = if tray.is_some() {
         app.keep_running()
     } else {
         app
     };
-    app.run();
-    drop(tray);
+    app.init(move || State::load(settings, tray)).run();
 }
 
 #[cfg(test)]

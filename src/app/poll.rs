@@ -7,6 +7,18 @@ impl State {
     pub(super) fn sync_target(&mut self, target: &Target) -> bool {
         if self.data_target.as_ref() == Some(target) { return false; }
         if self.data_target.replace(target.clone()).is_none() { return false; }
+        self.clear_remote();
+        self.polling_paused = false;
+        self.edit_path = rune::TextEdit::default();
+        self.edit_value = rune::TextEdit::default();
+        self.api_call_body = rune::TextEdit::default();
+        self.vertex_json = rune::TextEdit::default();
+        self.request_id = rune::TextEdit::default();
+        true
+    }
+
+    fn clear_remote(&mut self) {
+        self.discard_remote = self.busy();
         self.connection = Connection::NotConfigured;
         self.config = Load::Idle;
         self.config_node = Load::Idle;
@@ -33,7 +45,17 @@ impl State {
         self.app_version_checked = false;
         self.app_latest = Load::Idle;
         self.toast = None;
-        true
+    }
+
+    /// A remote management connection is independent of the local child process.
+    pub(super) fn server_stopped(&mut self) {
+        let target = self.target();
+        if ["localhost", "127.0.0.1", "[::1]"].iter().any(|host| {
+            target.base.eq_ignore_ascii_case(&format!("http://{host}:{}", self.settings.port))
+        }) {
+            self.clear_remote();
+            self.polling_paused = true;
+        }
     }
 
     fn next_job(&self, now: f64, tx: &mut rune::Tx, remote: bool) -> Option<Job> {
@@ -72,7 +94,7 @@ pub(super) fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
         s.apply(outcome, tx);
         changed = true;
     }
-    if s.server.drain() && s.page == Page::Logs { changed = true; }
+    if s.page == Page::Logs && s.server.drain() { changed = true; }
     let process = if s.server.is_running() {
         tx.wake_at(now + 0.5);
         ProcessState::Running
@@ -82,6 +104,7 @@ pub(super) fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
         ProcessState::Stopped
     };
     if s.process != process {
+        if s.process == ProcessState::Running { s.server_stopped(); }
         s.process = process;
         changed = true;
     }
@@ -95,7 +118,8 @@ pub(super) fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
         }
     }
     // A worker completion wakes poll again. Never advance another job's timer while busy.
-    if !s.busy() && let Some(job) = s.next_job(now, tx, !target.base.is_empty()) {
+    let remote = !s.polling_paused && !target.base.is_empty() && !target.key.is_empty();
+    if !s.busy() && let Some(job) = s.next_job(now, tx, remote) {
         s.start(job, tx);
         changed = true;
     }
@@ -115,12 +139,43 @@ mod tests {
         s.sync_target(&old);
         s.logs.push("private".into());
         s.credentials = Load::Ready(json!(["old"]));
+        s.api_call_body.replace_text("private");
         s.key_edit.replace_text("new".to_string());
         let mut tx = rune::Tx::default();
         assert!(poll(&mut s, 1.0, &mut tx));
         s.apply(Outcome { target: old, job: Job::CredentialRefresh("old".into()), result: Ok(json!({})) }, &mut tx);
         assert!(!s.busy() && s.logs.is_empty() && matches!(s.credentials, Load::Idle));
+        assert!(s.api_call_body.text.is_empty());
         assert_eq!(s.connection, Connection::NotConfigured);
+    }
+
+    #[test]
+    fn stopping_local_server_preserves_remote_connection() {
+        let mut s = State::default();
+        s.connection = Connection::Connected { version: None };
+        s.url_edit.replace_text("https://example.org");
+        s.server_stopped();
+        assert!(matches!(s.connection, Connection::Connected { .. }));
+        s.url_edit.replace_text(s.settings.local_base());
+        s.key_edit.replace_text("local-key");
+        s.page = Page::Logs;
+        s.server_stopped();
+        poll(&mut s, 10.0, &mut rune::Tx::default());
+        assert!(!s.busy());
+        assert_eq!(s.connection, Connection::NotConfigured);
+    }
+
+    #[test]
+    fn refreshed_accounts_and_cleared_history_drop_old_details() {
+        let mut s = State::default();
+        let mut tx = rune::Tx::default();
+        s.credential_models = Load::Ready(("removed".into(), json!(["old"])));
+        s.usage_queue = Load::Ready(json!(["old"]));
+        for job in [Job::Credentials, Job::UsageClear] {
+            s.apply(Outcome { target: s.target(), job, result: Ok(json!([])) }, &mut tx);
+        }
+        assert!(matches!(s.credential_models, Load::Idle));
+        assert!(matches!(s.usage_queue, Load::Idle));
     }
 
     #[test]

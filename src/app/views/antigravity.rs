@@ -1,10 +1,10 @@
 //! Antigravity: the Antigravity accounts, their models and cooldowns.
 
-use rune::{El, col, row, text};
-use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, Kit};
+use rune::{El, col, row};
+use rune_kit::{Button, ButtonVariant, Kit};
 
 use super::{Section, empty, hint, json_summary, page_title};
-use super::credentials::{account_name, cooldown_button};
+use super::credentials::{account_name, account_rows};
 use crate::app::{Load, OAuthStatus, Page, State};
 use crate::jobs::Job;
 use crate::t;
@@ -94,58 +94,5 @@ fn account_list(k: &Kit, value: &serde_json::Value, busy: bool) -> El {
         .into_iter()
         .filter(|item| is_antigravity(item))
         .collect();
-    if accounts.is_empty() {
-        return empty(k, t!("antigravity.none"));
-    }
-    let mut list = col().key("antigravity-list").w_full().gap(6.0);
-    for item in accounts {
-        let Some(name) = account_name(item) else { continue };
-        let status = item.get("status").or_else(|| item.get("disabled")).map(|v| json_summary(v)).unwrap_or_else(|| t!("common.active").into());
-        let disabled = item.get("disabled").and_then(|v| v.as_bool()).unwrap_or(false);
-        let badge = if disabled { BadgeVariant::Danger } else { BadgeVariant::Success };
-        let n = name.clone();
-        let n2 = name.clone();
-        let n3 = name.clone();
-        let n4 = name.clone();
-        list = list.child(
-            row()
-                .key(format!("antigravity/{name}"))
-                .w_full()
-                .gap(12.0)
-                .center_y()
-                .py(4.0)
-                .child(text(name).font(k.ty.ui_medium).color(k.c.text_base).grow(1.0))
-                .child(Badge::new(status).variant(badge).build(k))
-                .child(cooldown_button(k, item, busy))
-                .child(
-                    Button::new(if disabled { t!("common.enable") } else { t!("common.disable") })
-                        .variant(ButtonVariant::Neutral)
-                        .disabled(busy)
-                        .on_press(move |s: &mut State, tx: &mut rune::Tx| s.start(Job::CredentialStatus { name: n.clone(), disabled: !disabled }, tx))
-                        .build(k),
-                )
-                .child(
-                    Button::new(t!("common.models"))
-                        .variant(ButtonVariant::Ghost)
-                        .disabled(busy)
-                        .on_press(move |s: &mut State, tx: &mut rune::Tx| s.start(Job::CredentialModels(n2.clone()), tx))
-                        .build(k),
-                )
-                .child(
-                    Button::new(t!("common.refresh"))
-                        .variant(ButtonVariant::Ghost)
-                        .disabled(busy)
-                        .on_press(move |s: &mut State, tx: &mut rune::Tx| s.start(Job::CredentialRefresh(n3.clone()), tx))
-                        .build(k),
-                )
-                .child(
-                    Button::new(t!("common.delete"))
-                        .variant(ButtonVariant::Danger)
-                        .disabled(busy)
-                        .on_press(move |s: &mut State, tx: &mut rune::Tx| s.start(Job::CredentialDelete { name: n4.clone(), all: false }, tx))
-                        .build(k),
-                ),
-        );
-    }
-    list
+    account_rows(k, accounts, busy, "antigravity", t!("antigravity.none"))
 }

@@ -3,7 +3,7 @@
 use rune::{El, col, row, text};
 use rune_kit::{Button, ButtonVariant, Kit};
 
-use super::{Section, empty, hint, object_rows, page_title, text_row};
+use super::{Section, empty, hint, json_editor, object_rows, page_title, text_row};
 use crate::app::{Load, State};
 use crate::jobs::{Job, WriteOp};
 use crate::t;
@@ -19,6 +19,7 @@ pub fn providers(s: &State, k: &Kit) -> El {
         Load::Failed(e) => hint(k, t!("providers.configFailed", error = e)),
         Load::Idle => empty(k, t!("providers.idle")),
     };
+    let path_disabled = s.busy() || s.edit_path.text.trim().trim_matches('/').trim().is_empty();
     body = body.child(
         Section::new(t!("providers.config"))
             .action(
@@ -52,15 +53,16 @@ pub fn providers(s: &State, k: &Kit) -> El {
                     .w_full()
                     .gap(12.0)
                     .child(text_row(k, "edit-path", t!("providers.path"), &s.edit_path, false, |s| &mut s.edit_path))
-                    .child(text_row(k, "edit-value", t!("providers.jsonValue"), &s.edit_value, false, |s| &mut s.edit_value))
+                    .child(json_editor(k, "edit-value", t!("providers.jsonValue"), &s.edit_value, |s| &mut s.edit_value))
                     .child(
                         row()
                             .key("edit-actions")
+                            .flex_wrap()
                             .gap(8.0)
                             .child(
                                 Button::new(t!("providers.patch"))
                                     .variant(ButtonVariant::Submit)
-                                    .disabled(s.busy())
+                                    .disabled(path_disabled)
                                     .on_press(|s: &mut State, tx: &mut rune::Tx| {
                                         let path = s.edit_path.text.trim().to_string();
                                         match serde_json::from_str(&s.edit_value.text) {
@@ -73,7 +75,7 @@ pub fn providers(s: &State, k: &Kit) -> El {
                             .child(
                                 Button::new(t!("providers.replace"))
                                     .variant(ButtonVariant::Submit)
-                                    .disabled(s.busy())
+                                    .disabled(path_disabled)
                                     .on_press(|s: &mut State, tx: &mut rune::Tx| {
                                         let path = s.edit_path.text.trim().to_string();
                                         match serde_json::from_str(&s.edit_value.text) {
@@ -86,7 +88,7 @@ pub fn providers(s: &State, k: &Kit) -> El {
                             .child(
                                 Button::new(t!("providers.deletePath"))
                                     .variant(ButtonVariant::Danger)
-                                    .disabled(s.busy())
+                                    .disabled(path_disabled)
                                     .on_press(|s: &mut State, tx: &mut rune::Tx| {
                                         let path = s.edit_path.text.trim().to_string();
                                         s.write(&path, WriteOp::Delete, tx);
@@ -96,7 +98,7 @@ pub fn providers(s: &State, k: &Kit) -> El {
                             .child(
                                 Button::new(t!("providers.loadPath"))
                                     .variant(ButtonVariant::Ghost)
-                                    .disabled(s.busy())
+                                    .disabled(path_disabled)
                                     .on_press(|s: &mut State, tx: &mut rune::Tx| {
                                         let path = s.edit_path.text.trim().to_string();
                                         s.start(Job::ConfigNode(path), tx);
@@ -117,7 +119,7 @@ pub fn providers(s: &State, k: &Kit) -> El {
     }
 
     match &s.config_yaml {
-        Load::Ready(yaml) => body = body.child(Section::new(t!("providers.yaml")).child(text(yaml.clone()).font(k.ty.mono).color(k.c.text_muted)).build(k)),
+        Load::Ready(yaml) => body = body.child(Section::new(t!("providers.yaml")).child(text(yaml.clone()).font(k.ty.mono).color(k.c.text_muted).wrap_anywhere().selectable(true)).build(k)),
         Load::Failed(e) => body = body.child(Section::new(t!("providers.yaml")).child(hint(k, t!("providers.yamlFailed", error = e))).build(k)),
         Load::Idle => {}
     }
@@ -134,7 +136,7 @@ pub fn providers(s: &State, k: &Kit) -> El {
                     .key("api-call")
                     .w_full()
                     .gap(12.0)
-                    .child(text_row(k, "api-call-body", t!("providers.apiCallBody"), &s.api_call_body, false, |s| &mut s.api_call_body))
+                    .child(json_editor(k, "api-call-body", t!("providers.apiCallBody"), &s.api_call_body, |s| &mut s.api_call_body))
                     .child(
                         Button::new(t!("providers.send"))
                             .variant(ButtonVariant::Submit)

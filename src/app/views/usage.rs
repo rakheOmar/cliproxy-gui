@@ -13,6 +13,7 @@ pub fn usage(s: &State, k: &Kit) -> El {
     let busy = s.busy();
     let toolbar = row()
         .key("usage-actions")
+        .flex_wrap()
         .gap(8.0)
         .child(
             Button::new(t!("common.refresh"))
@@ -78,10 +79,11 @@ fn windows_card(k: &Kit, summary: &Summary) -> El {
 fn window_row(k: &Kit, key: &str, label: &str, totals: &Totals) -> El {
     row()
         .key(format!("window/{key}"))
+        .flex_wrap()
         .w_full()
         .gap(12.0)
         .center_y()
-        .child(text(label.to_string()).font(k.ty.small).color(k.c.text_faint).w(140.0))
+        .child(text(label.to_string()).font(k.ty.small).color(k.c.text_faint).w(140.0).wrap())
         .child(text(t!("usage.requests", count = totals.requests)).font(k.ty.ui).color(k.c.text_base))
         .child(text(t!("usage.tokens", count = totals.tokens())).font(k.ty.ui).color(k.c.text_muted))
 }
@@ -98,7 +100,7 @@ fn breakdown_card(k: &Kit, title: &str, key: &str, items: &[Breakdown]) -> El {
                     .key(format!("breakdown/{key}/{}", item.label))
                     .w_full()
                     .gap(2.0)
-                    .child(text(item.label.clone()).font(k.ty.ui_medium).color(k.c.text_base))
+                    .child(text(item.label.clone()).font(k.ty.ui_medium).color(k.c.text_base).wrap_anywhere())
                     .child(hint(k, t!("usage.requestsTokens", requests = item.totals.requests, tokens = item.totals.tokens()))),
             );
         }

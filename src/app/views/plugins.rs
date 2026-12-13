@@ -99,8 +99,8 @@ fn quota_card(s: &State, k: &Kit) -> El {
                 .key("quota-value")
                 .w_full()
                 .gap(4.0)
-                .child(rune::text(id.clone()).font(k.ty.small).color(k.c.text_muted))
-                .child(rune::text(serde_json::to_string_pretty(value).unwrap_or_default()).font(k.ty.mono).color(k.c.text_base)),
+                .child(rune::text(id.clone()).font(k.ty.small).color(k.c.text_muted).wrap_anywhere())
+                .child(rune::text(serde_json::to_string_pretty(value).unwrap_or_default()).font(k.ty.mono).color(k.c.text_base).wrap_anywhere().selectable(true)),
         ),
     };
     card.build(k)
@@ -170,8 +170,9 @@ fn entries(k: &Kit, value: &serde_json::Value, mode: EntryMode, busy: bool) -> E
                 .gap(12.0)
                 .center_y()
                 .py(4.0)
-                .child(rune::text(label).font(k.ty.ui_medium).color(k.c.text_base))
-                .child(rune::text(description).font(k.ty.small).color(k.c.text_muted).grow(1.0))
+                .child(col().grow(1.0).min_w(0.0).gap(2.0)
+                    .child(rune::text(label).font(k.ty.ui_medium).color(k.c.text_base).wrap_anywhere())
+                    .child(rune::text(description).font(k.ty.small).color(k.c.text_muted).wrap_anywhere()))
                 .child(action),
         );
     }

@@ -58,7 +58,7 @@ pub fn overview(s: &State, k: &Kit) -> El {
                     .key("connection-card")
                     .w_full()
                     .gap(8.0)
-                    .child(row().key("connection-state").gap(12.0).center_y().child(Badge::new(state).variant(variant).build(k)).child(text(detail).font(k.ty.ui).color(c.text_muted).shrink().wrap())),
+                    .child(row().key("connection-state").gap(12.0).center_y().child(Badge::new(state).variant(variant).build(k)).child(text(detail).font(k.ty.ui).color(c.text_muted).shrink().wrap_anywhere())),
             )
             .build(k),
     );
@@ -79,24 +79,19 @@ pub fn overview(s: &State, k: &Kit) -> El {
             .build(k),
     );
 
+    let stats = Section::new(t!("overview.quickStats")).action(
+        Button::new(t!("overview.loadUsage"))
+            .variant(ButtonVariant::Outline)
+            .disabled(s.busy())
+            .on_press(|s: &mut State, tx: &mut rune::Tx| s.start(Job::UsageQueue(50), tx))
+            .build(k),
+    );
     let stats = match &s.usage_queue {
-        Load::Ready(v) => object_rows_or_summary(k, v),
-        Load::Failed(e) => col().key("stats").w_full().gap(6.0).child(hint(k, t!("overview.usageFailed", error = e))),
-        Load::Idle => col().key("stats").w_full().gap(6.0).child(
-            row()
-                .key("stats-idle")
-                .gap(8.0)
-                .center_y()
-                .child(
-                    Button::new(t!("overview.loadUsage"))
-                        .variant(ButtonVariant::Outline)
-                        .disabled(s.busy())
-                        .on_press(|s: &mut State, tx: &mut rune::Tx| s.start(Job::UsageQueue(50), tx))
-                        .build(k),
-                ),
-        ),
+        Load::Ready(v) => stats.child(object_rows_or_summary(k, v)),
+        Load::Failed(e) => stats.child(hint(k, t!("overview.usageFailed", error = e))),
+        Load::Idle => stats,
     };
-    body = body.child(Section::new(t!("overview.quickStats")).child(stats).build(k));
+    body = body.child(stats.build(k));
 
     body
 }

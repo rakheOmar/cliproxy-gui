@@ -14,7 +14,7 @@ pub fn logs(s: &State, k: &Kit) -> El {
 
     let mut lines = col().key("log-lines").w_full().gap(1.0);
     for (i, line) in shown.iter().enumerate() {
-        lines = lines.child(text((*line).clone()).key(format!("log/{i}")).font(k.ty.mono).color(k.c.text_muted));
+        lines = lines.child(text((*line).clone()).key(format!("log/{i}")).font(k.ty.mono).color(k.c.text_muted).wrap_anywhere().selectable(true));
     }
 
     col()
@@ -27,6 +27,7 @@ pub fn logs(s: &State, k: &Kit) -> El {
                 .action(
                     row()
                         .key("log-actions")
+                        .flex_wrap().shrink()
                         .gap(8.0)
                         .child(
                             Button::new(t!("common.refresh"))
@@ -94,7 +95,7 @@ fn request_card(s: &State, k: &Kit) -> El {
     Section::new(t!("logs.requestRecord"))
         .action(Button::new(t!("logs.lookUp"))
             .variant(ButtonVariant::Outline)
-            .disabled(s.busy())
+            .disabled(s.busy() || s.request_id.text.trim().is_empty())
             .on_press(|s: &mut State, tx: &mut rune::Tx| s.start(Job::RequestLog(s.request_id.text.trim().to_string()), tx))
             .build(k))
         .child(
@@ -105,7 +106,10 @@ fn request_card(s: &State, k: &Kit) -> El {
                 .child(match &s.request_log {
                     Load::Idle => hint(k, t!("logs.noRequest")),
                     Load::Failed(message) => error_line(k, &Some(message.clone())),
-                    Load::Ready((id, value)) => hint(k, format!("{id}: {}", json_summary(value))),
+                    Load::Ready((id, value)) => {
+                        let record = value.as_str().map(str::to_string).unwrap_or_else(|| value.to_string());
+                        text(format!("{id}: {record}")).font(k.ty.mono).color(k.c.text_muted).wrap_anywhere().selectable(true)
+                    }
                 }),
         )
         .build(k)
@@ -116,7 +120,7 @@ fn models_card(s: &State, k: &Kit) -> El {
     Section::new(t!("logs.modelDefinitions"))
         .action(Button::new(t!("logs.loadModels"))
             .variant(ButtonVariant::Outline)
-            .disabled(s.busy())
+            .disabled(s.busy() || s.model_channel.text.trim().is_empty())
             .on_press(|s: &mut State, tx: &mut rune::Tx| s.start(Job::ModelDefinitions(s.model_channel.text.trim().to_string()), tx))
             .build(k))
         .child(
@@ -138,6 +142,6 @@ fn load_text(k: &Kit, load: &Load<String>, idle: &str) -> El {
     match load {
         Load::Idle => hint(k, idle),
         Load::Failed(message) => error_line(k, &Some(message.clone())),
-        Load::Ready(body) => text(body.clone()).font(k.ty.mono).color(k.c.text_muted),
+        Load::Ready(body) => text(body.clone()).font(k.ty.mono).color(k.c.text_muted).wrap_anywhere().selectable(true),
     }
 }

@@ -40,10 +40,12 @@ pub fn shell(s: &State, cx: &mut Cx<State>) -> El {
                 row()
                     .key("toast")
                     .pin(None, None, Some(16.0), Some(16.0))
+                    .max_w(620.0)
                     .justify_center()
                     .child(
                         row()
                             .key("toast-card")
+                            .shrink()
                             .mx(16.0)
                             .px(14.0)
                             .py(10.0)
@@ -51,7 +53,7 @@ pub fn shell(s: &State, cx: &mut Cx<State>) -> El {
                             .fill(bg)
                             .border(1.0, c.border_base)
                             .live_region(rune::LiveRegion::Polite)
-                            .child(text(&toast.text).font(k.ty.ui).color(ink)),
+                            .child(text(&toast.text).font(k.ty.ui).color(ink).shrink().wrap_anywhere()),
                     ),
             )
         }
@@ -144,7 +146,7 @@ fn header(s: &State, k: &rune_kit::Kit) -> El {
                     Button::new(if running { t!("header.stop") } else { t!("header.start") })
                         .variant(ButtonVariant::Neutral)
                         .disabled(!located || s.busy())
-                        .on_press(|s: &mut State, tx: &mut rune::Tx| s.toggle_server(tx))
+                        .on_press(move |s: &mut State, tx: &mut rune::Tx| s.set_server_running(!running, tx))
                         .build(k),
                 ),
         )
