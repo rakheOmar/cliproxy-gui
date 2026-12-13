@@ -30,10 +30,8 @@ struct Version<'a> {
 /// tags: non-numeric core parts count as 0, matching how tags are written in practice.
 fn parse(version: &str) -> Version<'_> {
     let version = version.trim().trim_start_matches(['v', 'V']);
-    let (core, pre) = match version.split_once('-') {
-        Some((core, pre)) => (core, pre.split('+').next().unwrap_or(pre)),
-        None => (version.split('+').next().unwrap_or(version), ""),
-    };
+    let version = version.split_once('+').map_or(version, |(core, _)| core);
+    let (core, pre) = version.split_once('-').unwrap_or((version, ""));
     Version {
         core: core.split('.').map(|p| p.parse::<u64>().unwrap_or(0)).collect(),
         pre: if pre.is_empty() { Vec::new() } else { pre.split('.').collect() },
@@ -135,20 +133,20 @@ pub fn pick_asset(assets: &[serde_json::Value], os: &str) -> Option<String> {
             && !name.ends_with(".sig")
             && !name.ends_with(".asc")
     };
-    let platform: &[&str] = match os {
-        "windows" => &["windows", ".exe"],
-        "macos" => &["macos", "darwin", "mac", ".dmg"],
-        _ => &["linux", ".appimage", ".deb", ".tar.gz"],
-    };
-    let candidates: Vec<&serde_json::Value> = assets.iter().filter(|a| usable(a)).collect();
-    let best = candidates
-        .iter()
-        .find(|a| {
-            let name = name_of(a);
-            platform.iter().any(|p| name.contains(p))
-        })
-        .or_else(|| candidates.first())?;
-    best.get("browser_download_url").and_then(|u| u.as_str()).map(str::to_string)
+    let mut fallback = None;
+    for asset in assets.iter().filter(|a| usable(a)) {
+        let name = name_of(asset);
+        let platform = name.split(|c: char| !c.is_ascii_alphanumeric()).find_map(|token| match token {
+            "windows" | "win" | "win32" | "win64" | "exe" | "msi" => Some("windows"),
+            "macos" | "darwin" | "mac" | "osx" | "dmg" | "pkg" => Some("macos"),
+            "linux" | "appimage" | "deb" | "rpm" => Some("linux"),
+            _ => None,
+        });
+        let url = asset["browser_download_url"].as_str();
+        if platform == Some(os) { return url.map(str::to_string); }
+        if platform.is_none() && fallback.is_none() { fallback = url; }
+    }
+    fallback.map(str::to_string)
 }
 
 /// Reads a release out of a GitHub-style release object.
@@ -156,9 +154,10 @@ pub fn parse_release(value: &serde_json::Value) -> Result<Release, ApiError> {
     let tag = value
         .get("tag_name")
         .and_then(|t| t.as_str())
+        .map(str::trim).filter(|tag| !tag.is_empty())
         .ok_or_else(|| ApiError::Invalid(crate::t!("error.response").to_string()))?;
-    let assets = value.get("assets").and_then(|a| a.as_array()).cloned().unwrap_or_default();
-    let url = pick_asset(&assets, std::env::consts::OS).unwrap_or_default();
+    let assets = value.get("assets").and_then(|a| a.as_array());
+    let url = assets.and_then(|a| pick_asset(a, std::env::consts::OS)).unwrap_or_default();
     let notes = value.get("body").and_then(|b| b.as_str()).unwrap_or_default();
     Ok(Release { tag: tag.to_string(), url, notes: notes.chars().take(600).collect() })
 }
@@ -168,13 +167,20 @@ pub fn staging_dir() -> PathBuf {
     std::env::temp_dir().join("cliproxy-gui-update")
 }
 
-/// Downloads `url` into the staging folder and returns the written file.
-pub fn download(url: &str) -> Result<PathBuf, ApiError> {
-    if url.is_empty() {
+fn asset_name(url: &str) -> Result<&str, ApiError> {
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    let name = path.rsplit('/').next().unwrap_or_default();
+    // Keep the final URL component a filename on both Unix and Windows (including
+    // drive prefixes, alternate data streams and trailing-dot normalization).
+    if name.is_empty() || name.ends_with(['.', ' ']) || name.contains(['\\', ':']) || name.chars().any(char::is_control) {
         return Err(ApiError::Invalid(crate::t!("settings.noReleaseAsset").to_string()));
     }
-    let name = url.rsplit('/').next().filter(|n| !n.is_empty() && !n.contains('?')).unwrap_or("cliproxy-gui-update");
-    let path = staging_dir().join(name);
+    Ok(name)
+}
+
+/// Downloads `url` into the staging folder and returns the written file.
+pub fn download(url: &str) -> Result<PathBuf, ApiError> {
+    let path = staging_dir().join(asset_name(url)?);
     api::public_download(url, &path)
 }
 
@@ -189,6 +195,7 @@ mod tests {
         assert!(!is_newer("1.0", "v1.0.0"));
         assert!(!is_newer("v0.1.0", "0.1.0"));
         assert!(is_newer("2", "1.99.99"));
+        assert!(!is_newer("1.0.0", "1.0.0+build-42"));
     }
 
     #[test]
@@ -210,10 +217,19 @@ mod tests {
         ];
         assert_eq!(pick_asset(&assets, "windows").as_deref(), Some("https://e/win"));
         assert_eq!(pick_asset(&assets, "linux").as_deref(), Some("https://e/linux"));
+        assert_eq!(pick_asset(&assets, "macos"), None);
         // No platform match: the first non-metadata asset is used.
         let plain = vec![serde_json::json!({"name": "build.bin", "browser_download_url": "https://e/bin"})];
         assert_eq!(pick_asset(&plain, "windows").as_deref(), Some("https://e/bin"));
         assert_eq!(pick_asset(&[], "windows"), None);
+    }
+
+    #[test]
+    fn downloads_use_only_a_safe_filename_from_the_url_path() {
+        assert_eq!(asset_name("https://e/app.exe?sig=a/b#c").unwrap(), "app.exe");
+        for bad in ["", "https://e/..", "https://e/.. ", r"https://e/..\other.exe", r"https://e/C:\file", "https://e/file:stream"] {
+            assert!(asset_name(bad).is_err());
+        }
     }
 
     #[test]

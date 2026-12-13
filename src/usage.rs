@@ -2,6 +2,7 @@
 //! rolls it up into per-model/provider/key totals plus rolling 5h/7d quota windows.
 
 use std::collections::{BTreeMap, HashSet};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// One request recorded from the server's usage queue.
@@ -229,6 +230,8 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 
 /// How many events the local history keeps.
 pub const MAX_EVENTS: usize = 5000;
+/// Bound large raw records (headers, usage breakdowns, etc.) as well as record count.
+const MAX_BYTES: usize = 32 * 1024 * 1024;
 
 /// The local history file, next to the settings.
 pub fn store_path() -> PathBuf {
@@ -242,31 +245,51 @@ pub fn append(values: &[serde_json::Value]) -> std::io::Result<usize> {
 }
 
 fn read_history(path: &Path) -> std::io::Result<String> {
-    match std::fs::read_to_string(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        result => result,
+    let mut file = match std::fs::File::open(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        result => result?,
+    };
+    if file.metadata()?.len() > MAX_BYTES as u64 {
+        use std::io::BufRead;
+        // Start one byte early so that a complete first line is never discarded.
+        file.seek(SeekFrom::End(-(MAX_BYTES as i64) - 1))?;
+        let mut reader = std::io::BufReader::new(file);
+        reader.skip_until(b'\n')?;
+        return std::io::read_to_string(reader.take(MAX_BYTES as u64));
     }
+    std::io::read_to_string(file.take(MAX_BYTES as u64))
+}
+
+fn recent_lines(text: &str) -> Vec<&str> {
+    let mut lines: Vec<_> = text.lines().rev().filter(|l| !l.trim().is_empty()).take(MAX_EVENTS).collect();
+    lines.reverse();
+    lines
 }
 
 pub fn append_to(path: &Path, values: &[serde_json::Value]) -> std::io::Result<usize> {
-    let mut lines: Vec<String> = read_history(path)?.lines().map(str::to_string).filter(|l| !l.trim().is_empty()).collect();
-    let mut seen: HashSet<String> = lines.iter().cloned().collect();
-    let mut added = 0;
-    for value in values {
-        let line = value.to_string();
-        if seen.insert(line.clone()) {
-            lines.push(line);
-            added += 1;
-        }
+    let text = read_history(path)?;
+    let mut lines = recent_lines(&text);
+    let before = lines.len();
+    let mut seen: HashSet<_> = lines.iter().copied().collect();
+    let incoming: Vec<_> = values.iter().map(ToString::to_string).collect();
+    for line in &incoming {
+        if seen.insert(line.as_str()) { lines.push(line); }
     }
-    if lines.len() > MAX_EVENTS {
-        lines.drain(..lines.len() - MAX_EVENTS);
-    }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(path, lines.join("\n") + "\n")?;
-    Ok(added)
+    let added = lines.len() - before;
+    if added == 0 { return Ok(0); }
+    let mut remaining = MAX_BYTES;
+    let keep = lines.iter().rev().take(MAX_EVENTS).take_while(|line| {
+        let Some(left) = remaining.checked_sub(line.len() + 1) else { return false };
+        remaining = left;
+        true
+    }).count();
+    if keep == 0 { return Err(std::io::ErrorKind::FileTooLarge.into()); }
+    crate::profiles::replace_file(path, |file| {
+        let mut writer = BufWriter::new(file);
+        for line in &lines[lines.len() - keep..] { writeln!(writer, "{line}")?; }
+        writer.flush()
+    })?;
+    Ok(added.min(keep))
 }
 
 /// Reads the stored history back as events.
@@ -276,7 +299,7 @@ pub fn load() -> std::io::Result<Vec<UsageEvent>> {
 
 pub fn load_from(path: &Path) -> std::io::Result<Vec<UsageEvent>> {
     let text = read_history(path)?;
-    Ok(text.lines().filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok()).filter_map(|v| from_value(&v)).collect())
+    Ok(recent_lines(&text).into_iter().filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok()).filter_map(|v| from_value(&v)).collect())
 }
 
 /// Deletes the local history.
@@ -298,6 +321,22 @@ mod tests {
 
     fn event(at: Option<f64>, model: &str) -> UsageEvent {
         UsageEvent { at, model: model.into(), input: 10, output: 5, ..UsageEvent::default() }
+    }
+
+    #[test]
+    fn oversized_history_keeps_only_recent_complete_records() {
+        let path = std::env::temp_dir().join(format!("cliproxy-history-large-{}.jsonl", std::process::id()));
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.seek(SeekFrom::Start(MAX_BYTES as u64)).unwrap();
+        writeln!(file, "\n{}", json!({"model":"newest"})).unwrap();
+        drop(file);
+        assert_eq!(load_from(&path).unwrap()[0].model, "newest");
+        let items: Vec<_> = (0..=MAX_EVENTS).map(|id| json!({"model":id})).collect();
+        assert_eq!(append_to(&path, &items).unwrap(), MAX_EVENTS);
+        let events = load_from(&path).unwrap();
+        assert_eq!(events.len(), MAX_EVENTS);
+        assert_eq!(events[0].model, "1");
+        clear_at(&path).unwrap();
     }
 
     #[test]

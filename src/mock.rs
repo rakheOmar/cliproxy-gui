@@ -94,7 +94,10 @@ fn not_found() -> Reply {
 
 /// Reads one request, routes it, and writes the reply.
 fn serve(stream: TcpStream, key: &str) -> std::io::Result<()> {
-    let mut reader = BufReader::new(stream);
+    let timeout = Some(std::time::Duration::from_secs(2));
+    stream.set_read_timeout(timeout)?;
+    stream.set_write_timeout(timeout)?;
+    let mut reader = BufReader::new(stream).take(64 * 1024);
     let mut line = String::new();
     if reader.read_line(&mut line)? == 0 {
         return Ok(());
@@ -107,7 +110,7 @@ fn serve(stream: TcpStream, key: &str) -> std::io::Result<()> {
     loop {
         let mut header = String::new();
         if reader.read_line(&mut header)? == 0 {
-            break;
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
         }
         let header = header.trim_end();
         if header.is_empty() {
@@ -122,6 +125,8 @@ fn serve(stream: TcpStream, key: &str) -> std::io::Result<()> {
         .find(|(name, _)| name == "content-length")
         .and_then(|(_, value)| value.parse().ok())
         .unwrap_or(0);
+    if length > 1024 * 1024 { return Err(std::io::ErrorKind::InvalidData.into()); }
+    let mut reader = reader.into_inner();
     let mut body = vec![0u8; length];
     if length > 0 {
         reader.read_exact(&mut body)?;
@@ -134,6 +139,9 @@ fn serve(stream: TcpStream, key: &str) -> std::io::Result<()> {
     let authorized = header("authorization").and_then(|v| v.strip_prefix("Bearer ")).map(str::trim) == Some(key)
         || header("x-management-key") == Some(key);
 
+    if target == "/test/truncated" && !authorized {
+        return reader.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\npartial");
+    }
     let reply = if authorized && target.contains("/oauth/import") && header("content-type") != Some("multipart/form-data; boundary=cliproxy-gui-vertex") {
         json_reply(400, json!({"error": "file required"}))
     } else if authorized {
@@ -179,18 +187,17 @@ fn route(method: &str, target: &str, body: &str) -> Reply {
     };
     let param = |name: &str| query.get(name).cloned().unwrap_or_default();
     match (method, rest) {
-        ("GET", ["config"]) => ok(json!({ "port": 8317, "access": { "api-keys": ["k1"] } })),
-        ("PUT", ["config"]) => ok(json!({ "replaced": parse_body(body) })),
-        ("PATCH", ["config"]) => ok(json!({ "patched": parse_body(body) })),
-        ("DELETE", ["config"]) => ok(json!({ "reset": true })),
+        ("GET", ["test", "invalid-json"]) => Reply { status: 200, content_type: "text/html", body: "<html>Login</html>".into() },
+        ("GET", ["config", tail @ ..]) => {
+            let config = json!({"config-version":8, "server":{"port":8317}, "access":{"api-keys":["k1"]}});
+            tail.iter().try_fold(&config, |v, key| v.get(decode(key))).cloned().map_or_else(not_found, ok)
+        }
         ("GET", ["config.yaml"]) => Reply {
             status: 200,
             content_type: "text/yaml",
-            body: "port: 8317\naccess:\n  api-keys:\n    - k1\n".to_string(),
+            body: "config-version: 8\nserver:\n  port: 8317\naccess:\n  api-keys:\n    - k1\n".to_string(),
         },
-        ("GET", ["config", tail @ ..]) if !tail.is_empty() => {
-            ok(json!({ "path": join(tail), "value": { "enabled": true } }))
-        }
+        // Echo write arguments so tests can assert the method, encoded path and body.
         ("PUT", ["config", tail @ ..]) if !tail.is_empty() => {
             ok(json!({ "path": join(tail), "put": parse_body(body) }))
         }
@@ -203,26 +210,31 @@ fn route(method: &str, target: &str, body: &str) -> Reply {
         ("GET", ["server", "server-id"]) => ok(json!({"server-id": "mock"})),
         ("GET", ["server", "latest-version"]) => ok(json!({"latest-version": "v8.1.0"})),
         ("GET", ["observability", "logs"]) => {
-            let start: u32 = param("cursor").strip_prefix('c').and_then(|n| n.parse().ok()).unwrap_or(0);
-            let limit: u32 = param("limit").parse().unwrap_or(10);
-            let lines: Vec<String> = (start + 1..=start + limit).map(|i| format!("line {i}")).collect();
+            let start: u64 = param("cursor").strip_prefix('c').and_then(|n| n.parse().ok()).unwrap_or(0);
+            let limit = param("limit").parse::<u64>().unwrap_or(10).min(2000);
+            let end = start.saturating_add(limit);
+            let lines: Vec<String> = (start..end).map(|i| format!("line {}", i + 1)).collect();
             ok(json!({
                 "lines": lines,
                 "line-count": lines.len(),
-                "next-cursor": format!("c{}", start + limit),
+                "next-cursor": format!("c{end}"),
             }))
         }
-        ("GET", ["observability", "logs", "errors"]) => ok(json!({ "lines": ["error: boom"] })),
+        ("GET", ["observability", "logs", "errors"]) => ok(json!({ "files": [{"name":"error-r1.log","size":12,"modified":1234}] })),
         ("DELETE", ["observability", "logs"]) => ok(json!({ "status": "ok" })),
         ("GET", ["observability", "logs", "requests", id]) => {
-            ok(json!({ "id": decode(id), "status": 200 }))
+            Reply { status: 200, content_type: "text/plain", body: format!("request: {}", decode(id)) }
         }
         ("GET", ["observability", "usage", "queue"]) => {
-            let count: u32 = param("count").parse().unwrap_or(0);
+            let count = match query.get("count").map(|v| v.parse::<u32>()) {
+                None => 1,
+                Some(Ok(count)) if count > 0 => count.min(5000),
+                _ => return json_reply(400, json!({"error":"count must be a positive integer"})),
+            };
             ok(json!((1..=count).map(|id| json!({"model": "demo", "id": id})).collect::<Vec<_>>()))
         }
         ("GET", ["observability", "usage", "api-keys"]) => {
-            ok(json!({ "keys": [{ "key": "k1", "requests": 3 }] }))
+            ok(json!({"demo":{"https://example.com|k1":{"success":3,"failed":0,"recent_requests":[]}}}))
         }
         ("GET", ["credentials"]) => ok(json!({ "files": [{ "name": "alpha", "disabled": false }] })),
         ("PATCH", ["credentials", "status"]) => {

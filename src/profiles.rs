@@ -1,6 +1,8 @@
 //! Saved server profiles and the last-used connection, persisted as JSON next to other app data.
 
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -59,12 +61,18 @@ impl Settings {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let file = path();
-        if let Some(dir) = file.parent() {
-            std::fs::create_dir_all(dir)?;
+        self.save_to(&path())
+    }
+
+    fn save_to(&self, file: &Path) -> io::Result<()> {
+        // Loading defaults after a read/parse failure must not erase the original profiles.
+        match fs::read(file) {
+            Ok(data) => { serde_json::from_slice::<Self>(&data).map_err(io::Error::other)?; }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
         let data = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        std::fs::write(file, data)
+        replace_file(file, |f| f.write_all(data.as_bytes()))
     }
 
     /// The active profile, if one is set.
@@ -107,6 +115,45 @@ impl Settings {
     }
 }
 
+/// Configs, usage history and backups can all contain keys.
+pub(crate) fn create_private(path: &Path) -> io::Result<File> {
+    let mut options = File::options();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.write(true).create_new(true).open(path)
+}
+
+/// Publish only a complete file. Keep the staging file on the same filesystem and
+/// refuse to silently replace a symlink or bypass a read-only destination.
+pub(crate) fn replace_file(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() || meta.permissions().readonly() => return Err(io::ErrorKind::PermissionDenied.into()),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    if let Some(dir) = path.parent() { fs::create_dir_all(dir)?; }
+    let (temp, mut file) = loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let temp = path.with_file_name(format!(".cliproxy-{}-{id}.tmp", std::process::id()));
+        if temp == path { continue; }
+        match create_private(&temp) {
+            Ok(file) => break (temp, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let result = write(&mut file).and_then(|_| file.sync_all());
+    drop(file);
+    let result = result.and_then(|_| fs::rename(&temp, path));
+    if result.is_err() { let _ = fs::remove_file(temp); }
+    result
+}
+
 /// Where settings live: the platform's config dir for this app.
 pub fn path() -> PathBuf {
     let base = if cfg!(windows) {
@@ -123,6 +170,22 @@ pub fn path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_writes_and_invalid_settings_keep_the_original() {
+        let dir = std::env::temp_dir().join(format!("cliproxy-gui-save-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, "{").unwrap();
+        assert!(Settings::default().save_to(&path).is_err());
+        assert!(replace_file(&path, |f| {
+            f.write_all(b"partial")?;
+            Err(io::ErrorKind::Interrupted.into())
+        }).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn upsert_replaces_by_name_and_activates() {

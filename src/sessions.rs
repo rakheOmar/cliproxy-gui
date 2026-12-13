@@ -5,13 +5,15 @@
 //! The first line is `session_meta` (id, cwd, timestamp); user turns are `response_item`
 //! lines whose payload is a `message` with role `user`. Unknown lines are skipped.
 
-use std::io::BufRead;
+use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 
 /// How many sessions are listed (newest first).
 const MAX_SESSIONS: usize = 50;
 /// How many lines of a rollout file are inspected for meta and the first message.
 const MAX_LINES: usize = 200;
+/// A rollout can contain multi-megabyte embedded images on a single line.
+const MAX_BYTES: u64 = 4 * 1024 * 1024;
 /// How deep the walk descends below the sessions root.
 const MAX_DEPTH: usize = 5;
 /// The longest preview kept per session.
@@ -59,9 +61,10 @@ fn collect(dir: &Path, depth: usize, files: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_dir() {
             collect(&path, depth + 1, files);
-        } else if path.extension().is_some_and(|e| e == "jsonl") {
+        } else if kind.is_file() && path.extension().is_some_and(|e| e == "jsonl") {
             files.push(path);
         }
     }
@@ -77,9 +80,8 @@ pub fn read_session(path: &Path) -> std::io::Result<Session> {
         preview: String::new(),
         path: path.to_path_buf(),
     };
-    for line in std::io::BufReader::new(file).lines().take(MAX_LINES) {
-        let Ok(line) = line else { break };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+    for line in std::io::BufReader::new(file.take(MAX_BYTES)).split(b'\n').take(MAX_LINES) {
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&line?) else { continue };
         match value.get("type").and_then(|t| t.as_str()) {
             Some("session_meta") => {
                 let payload = value.get("payload").unwrap_or(&value);
@@ -92,10 +94,10 @@ pub fn read_session(path: &Path) -> std::io::Result<Session> {
                 if payload.get("type").and_then(|t| t.as_str()) != Some("message") || payload.get("role").and_then(|r| r.as_str()) != Some("user") {
                     continue;
                 }
-                let content = payload.get("content").and_then(|c| c.as_array()).cloned().unwrap_or_default();
+                let Some(content) = payload.get("content").and_then(|c| c.as_array()) else { continue };
                 for part in content {
                     let Some(text) = part.get("text").and_then(|t| t.as_str()) else { continue };
-                    if text.trim_start().starts_with('<') {
+                    if text.trim().is_empty() || text.trim_start().starts_with('<') {
                         // Environment context and other injected blocks, not the user's words.
                         continue;
                     }
@@ -124,12 +126,13 @@ fn short_when(stamp: String) -> String {
 
 /// Collapses whitespace and caps the length.
 fn shorten(text: &str) -> String {
-    let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if one_line.chars().count() <= MAX_PREVIEW {
-        return one_line;
+    let mut chars = text.split_whitespace().flat_map(|word| std::iter::once(' ').chain(word.chars())).skip(1);
+    let mut preview: String = chars.by_ref().take(MAX_PREVIEW).collect();
+    if chars.next().is_some() {
+        preview.pop();
+        preview.push('…');
     }
-    let cut: String = one_line.chars().take(MAX_PREVIEW - 1).collect();
-    format!("{cut}…")
+    preview
 }
 
 #[cfg(test)]
@@ -197,6 +200,17 @@ mod tests {
         }
         let ids: Vec<String> = scan_in(&root).into_iter().map(|s| s.id).collect();
         assert_eq!(ids, vec!["rollout-2026-12-10T10-00-00-c.jsonl", "rollout-2026-12-09T10-00-00-b.jsonl", "rollout-2026-12-08T10-00-00-a.jsonl"]);
+    }
+
+    #[test]
+    fn scan_skips_invalid_bytes_and_blank_content() {
+        let root = temp_root("invalid");
+        let path = root.join("rollout-demo.jsonl");
+        let mut bytes = b"\xff\n".to_vec();
+        bytes.extend_from_slice(br#"{"type":"session_meta","payload":{"id":"demo"}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"text":"  "},{"text":"hello"}]}}"#);
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(scan_in(&root)[0].preview, "hello");
     }
 
     #[test]

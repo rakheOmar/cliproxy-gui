@@ -66,23 +66,31 @@ pub fn detect_in(home: &Path, cwd: &Path) -> Vec<Server> {
 
 /// The MCP server entries of one JSON file under `key`.
 pub fn servers_in(path: &Path, key: &str, host: &str) -> Vec<Server> {
-    let Some(object) = read_object(path, key) else { return Vec::new() };
-    object
-        .iter()
-        .map(|(name, entry)| Server { host: host.to_string(), config_key: key.to_string(), path: path.to_path_buf(), name: name.clone(), detail: detail(entry) })
-        .collect()
-}
-
-fn read_object(path: &Path, key: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
-    let text = fs::read_to_string(path).ok()?;
-    let value = serde_json::from_str::<serde_json::Value>(&text).ok()?;
-    value.get(key).and_then(|v| v.as_object()).cloned()
+    let Ok(value) = clients::read_json(path) else { return Vec::new() };
+    let Some(object) = value[key].as_object() else { return Vec::new() };
+    let mut servers = Vec::new();
+    let mut push = |key: &str, name: &str, entry: &serde_json::Value| {
+        servers.push(Server { host: host.to_string(), config_key: key.to_string(), path: path.to_path_buf(), name: name.to_string(), detail: detail(entry) });
+    };
+    for (name, entry) in object {
+        if host == "OpenCode" && name == "servers" {
+            if let Some(nested) = entry.as_object() {
+                for (id, server) in nested { push("mcp.servers", id, server); }
+            }
+        } else if host != "OpenCode" || name != "timeout" {
+            push(key, name, entry);
+        }
+    }
+    servers
 }
 
 /// A one-line transport summary: the URL, or the command line.
 fn detail(entry: &serde_json::Value) -> String {
     if let Some(url) = entry.get("url").and_then(|v| v.as_str()) {
         return url.to_string();
+    }
+    if let Some(command) = entry["command"].as_array() {
+        return command.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" ");
     }
     let command = entry.get("command").and_then(|v| v.as_str()).unwrap_or("");
     let args = entry
@@ -97,13 +105,10 @@ fn detail(entry: &serde_json::Value) -> String {
 pub fn remove(path: &Path, key: &str, name: &str) -> std::io::Result<PathBuf> {
     let text = fs::read_to_string(path)?;
     let mut value = serde_json::from_str::<serde_json::Value>(&text).map_err(std::io::Error::other)?;
-    value.get_mut(key).and_then(|v| v.as_object_mut()).and_then(|obj| obj.remove(name))
+    let entries = if key == "mcp.servers" { value.pointer_mut("/mcp/servers") } else { value.get_mut(key) };
+    entries.and_then(|v| v.as_object_mut()).and_then(|obj| obj.remove(name))
         .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
-    let backup = clients::backup(path)?;
-    let mut out = serde_json::to_string_pretty(&value).map_err(std::io::Error::other)?;
-    out.push('\n');
-    fs::write(path, out)?;
-    Ok(backup)
+    clients::write_json(path, &value)
 }
 
 /// The path of a host's MCP file.
@@ -122,15 +127,16 @@ pub fn add_server(path: &Path, key: &str, name: &str, entry: &serde_json::Value)
     let mut value = clients::read_json(path)?;
     let root = value.as_object_mut().ok_or_else(|| std::io::Error::other(crate::t!("clients.invalidConfig")))?;
     let servers = root.entry(key.to_string()).or_insert_with(|| serde_json::json!({}));
+    let opencode = key == "mcp" && path.ends_with("opencode.json");
+    let servers = if opencode && (servers.get("servers").is_some() || servers.get("timeout").is_some() || matches!(name, "timeout" | "servers")) {
+        let mcp = servers.as_object_mut().ok_or_else(|| std::io::Error::other(crate::t!("clients.invalidConfig")))?;
+        mcp.entry("servers").or_insert_with(|| serde_json::json!({}))
+    } else { servers };
     let Some(servers) = servers.as_object_mut() else {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, crate::t!("clients.invalidConfig")));
     };
     servers.insert(name.to_string(), entry.clone());
-    let backup = clients::backup(path)?;
-    let mut out = serde_json::to_string_pretty(&value).map_err(std::io::Error::other)?;
-    out.push('\n');
-    fs::write(path, out)?;
-    Ok(backup)
+    clients::write_json(path, &value)
 }
 
 /// Every agent skill under `~/.claude/skills` and the project's `.claude/skills`.
@@ -202,6 +208,18 @@ mod tests {
         assert_eq!(servers.len(), 2);
         assert!(servers.iter().any(|s| s.name == "fs" && s.detail == "npx -y mcp-fs ."));
         assert!(servers.iter().any(|s| s.name == "web" && s.detail == "http://localhost:7777/sse"));
+    }
+
+    #[test]
+    fn opencode_nested_servers_leave_timeout_settings_alone() {
+        let file = temp("nested").join("opencode.json");
+        fs::write(&file, r#"{"mcp":{"timeout":{"startup":55},"servers":{}}}"#).unwrap();
+        add_server(&file, "mcp", "local", &serde_json::json!({"type":"local", "command":["npx", "-y", "demo"]})).unwrap();
+        let entries = servers_in(&file, "mcp", "OpenCode");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].detail, "npx -y demo");
+        remove(&file, &entries[0].config_key, &entries[0].name).unwrap();
+        assert_eq!(clients::read_json(&file).unwrap()["mcp"], serde_json::json!({"timeout":{"startup":55},"servers":{}}));
     }
 
     #[test]

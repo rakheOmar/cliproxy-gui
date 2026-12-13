@@ -1,8 +1,6 @@
 //! Background requests: each job runs its blocking API call on Rune's worker pool through
 //! [`Latest`], and the app's `poll` drains finished results and folds them into the state.
 
-use std::sync::OnceLock;
-
 use rune::Latest;
 
 use crate::api::{self, ApiError, Target};
@@ -11,18 +9,6 @@ use crate::mcp;
 use crate::sessions;
 use crate::update;
 use crate::usage;
-
-/// The HTTP agent shared by every job.
-pub(crate) fn agent() -> &'static ureq::Agent {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .timeout_global(Some(std::time::Duration::from_secs(15)))
-            .build()
-            .into()
-    })
-}
 
 /// What a finished job was for.
 #[derive(Clone, Debug, PartialEq)]
@@ -121,8 +107,19 @@ impl Jobs {
 
     /// Runs `job` against `target` on the worker pool.
     pub fn start(&mut self, target: Target, job: Job) {
+        self.start_with(target, job, execute);
+    }
+
+    fn start_with(&mut self, target: Target, job: Job, run: fn(&Target, &Job) -> Result<serde_json::Value, ApiError>) {
+        if self.busy { return; }
         self.busy = true;
-        self.latest.request(job, move |job| Outcome { result: execute(&target, &job), job, target });
+        self.latest.request(job, move |job| {
+            // Rune settles a panicked request without an answer or wake. Always land an
+            // outcome so the app can drain the lane and report the failed operation.
+            let result = std::panic::catch_unwind(|| run(&target, &job))
+                .unwrap_or_else(|_| Err(ApiError::Local(crate::t!("error.jobFailed").into())));
+            Outcome { result, job, target }
+        });
     }
 }
 
@@ -205,7 +202,7 @@ fn execute(t: &Target, job: &Job) -> Result<serde_json::Value, ApiError> {
         }
         Job::McpDetect => clients_result(Ok((mcp::detect(), mcp::skills()))),
         Job::McpRemove { path, key, name } => clients_result(
-            mcp::remove(std::path::Path::new(&path), &key, &name)
+            mcp::remove(std::path::Path::new(path), key, name)
                 .map(|backup| serde_json::json!({ "backup": backup.display().to_string() })),
         ),
         Job::McpAdd { host, name, entry } => match mcp::HOSTS.iter().find(|h| h.label == host) {
@@ -216,7 +213,7 @@ fn execute(t: &Target, job: &Job) -> Result<serde_json::Value, ApiError> {
         },
         Job::SessionsDetect => clients_result(Ok(sessions::scan(&clients::home()))),
         Job::UpdateCheck => update::latest().map(|r| serde_json::to_value(r).unwrap_or_default()),
-        Job::UpdateDownload(url) => update::download(&url).map(|p| serde_json::json!(p.to_string_lossy())),
+        Job::UpdateDownload(url) => update::download(url).map(|p| serde_json::json!(p.to_string_lossy())),
     }
 }
 
@@ -228,4 +225,25 @@ fn clients_result<T: serde::Serialize>(result: std::io::Result<T>) -> Result<ser
 /// The stored usage history as a JSON array of events.
 fn events_value() -> Result<serde_json::Value, ApiError> {
     clients_result(usage::load())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panic_wakes_the_lane_and_untaken_results_are_not_superseded() {
+        let mut jobs = Jobs::default();
+        let (wake, ready) = std::sync::mpsc::channel();
+        jobs.set_waker(std::sync::Arc::new(move || { let _ = wake.send(()); }));
+        let target = Target::new("", "");
+        jobs.start_with(target.clone(), Job::Ping, |_, _| panic!("worker failed"));
+        ready.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(jobs.is_pending());
+        jobs.start(target, Job::Config);
+        let outcome = jobs.take().unwrap();
+        assert_eq!(outcome.job, Job::Ping);
+        assert!(matches!(outcome.result, Err(ApiError::Local(_))));
+        assert!(!jobs.is_pending());
+    }
 }

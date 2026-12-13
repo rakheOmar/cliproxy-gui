@@ -22,18 +22,15 @@ impl Target {
         format!("{}/v8/management", self.base)
     }
 
-    fn agent(&self) -> ureq::Agent {
-        ureq::Agent::config_builder()
+    fn send(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, ApiError> {
+        let url = format!("{}{}", self.root(), path);
+        // Never follow redirects with the management credential.
+        static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+        let agent = AGENT.get_or_init(|| ureq::Agent::config_builder()
             .http_status_as_error(false)
             .max_redirects(0)
             .timeout_global(Some(std::time::Duration::from_secs(15)))
-            .build()
-            .into()
-    }
-
-    fn send(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, ApiError> {
-        let url = format!("{}{}", self.root(), path);
-        let agent = self.agent();
+            .build().into());
         let empty = Value::Object(Default::default());
         fn auth<B>(req: ureq::RequestBuilder<B>, key: &str) -> ureq::RequestBuilder<B> {
             req.header("Authorization", format!("Bearer {key}"))
@@ -63,22 +60,22 @@ impl Target {
         };
         let status = resp.status().as_u16();
         let body = resp.body_mut().read_to_string().map_err(|e| ApiError::Transport(e.to_string()))?;
-        let value = if path == "/config.yaml" && status == 200 {
+        let value = if status == 200 && (path == "/config.yaml" || path.starts_with("/observability/logs/requests/")) {
             Value::String(body)
-        } else if body.trim().is_empty() {
+        } else if matches!(status, 204 | 205) {
             Value::Null
         } else {
             match serde_json::from_str(&body) {
                 Ok(v) => v,
-                Err(e) if status == 200 && resp.headers().get("content-type").is_some_and(|h| h.as_bytes().starts_with(b"application/json")) => {
+                Err(e) if (200..=299).contains(&status) => {
                     return Err(ApiError::Invalid(e.to_string()));
                 }
                 Err(_) => Value::String(body),
             }
         };
         match status {
-            200 if path == "/server/server-id" => {
-                if value.get("server-id").and_then(Value::as_str).is_none() {
+            200..=299 if path == "/server/server-id" => {
+                if value.get("server-id").and_then(Value::as_str).is_none_or(|id| id.trim().is_empty()) {
                     return Err(ApiError::Invalid(crate::t!("error.response").into()));
                 }
                 Ok(resp.headers().get("X-CPA-VERSION").and_then(|v| v.to_str().ok()).map_or(Value::Null, |v| Value::String(v.into())))
@@ -167,7 +164,7 @@ pub fn logs(t: &Target, after: Option<&str>, limit: Option<u32>) -> Result<Value
     t.get(&format!("/observability/logs{q}"))
 }
 
-/// The error log's lines.
+/// Metadata for the available request error log files.
 pub fn error_logs(t: &Target) -> Result<Value, ApiError> {
     t.get("/observability/logs/errors")
 }
@@ -339,16 +336,18 @@ fn explain(v: &Value) -> (String, String) {
     (code, message)
 }
 
-/// Percent-encodes a query value (RFC 3986 unreserved characters stay).
 /// Fetches any public JSON document (no management key), e.g. a release listing.
 pub fn public_json(url: &str) -> Result<Value, ApiError> {
-    let resp = crate::jobs::agent()
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(std::time::Duration::from_secs(15)))
+        .build().into();
+    let mut resp = agent
         .get(url)
         .header("Accept", "application/json")
         .header("User-Agent", format!("cliproxy-gui/{}", env!("CARGO_PKG_VERSION")))
         .call()
         .map_err(|e| ApiError::Transport(e.to_string()))?;
-    let mut resp = resp;
     let status = resp.status().as_u16();
     let body = resp.body_mut().read_to_string().map_err(|e| ApiError::Transport(e.to_string()))?;
     if !(200..=299).contains(&status) {
@@ -360,6 +359,8 @@ pub fn public_json(url: &str) -> Result<Value, ApiError> {
 /// Downloads a public file (no management key) to `path`, streaming it instead of
 /// buffering, with a timeout sized for large binaries. Returns the written path.
 pub fn public_download(url: &str, path: &std::path::Path) -> Result<std::path::PathBuf, ApiError> {
+    use std::io::{ErrorKind, Read};
+    const LIMIT: u64 = 1024 * 1024 * 1024;
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_global(Some(std::time::Duration::from_secs(600)))
@@ -371,18 +372,24 @@ pub fn public_download(url: &str, path: &std::path::Path) -> Result<std::path::P
         .call()
         .map_err(|e| ApiError::Transport(e.to_string()))?;
     let status = resp.status().as_u16();
-    if !(200..=299).contains(&status) {
+    if status != 200 {
         let body = resp.body_mut().read_to_string().unwrap_or_default();
         return Err(ApiError::Status { status, code: "http".into(), message: body.chars().take(300).collect() });
     }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| ApiError::Invalid(e.to_string()))?;
+    let length = resp.headers().get("content-length").and_then(|h| h.to_str().ok()).and_then(|s| s.parse::<u64>().ok());
+    if length.is_some_and(|size| size > LIMIT) {
+        return Err(ApiError::Invalid(std::io::Error::from(ErrorKind::FileTooLarge).to_string()));
     }
-    let mut file = std::fs::File::create(path).map_err(|e| ApiError::Invalid(e.to_string()))?;
-    std::io::copy(&mut resp.body_mut().as_reader(), &mut file).map_err(|e| ApiError::Transport(e.to_string()))?;
+    crate::profiles::replace_file(path, |file| {
+        let written = std::io::copy(&mut resp.body_mut().as_reader().take(LIMIT + 1), file)?;
+        if written > LIMIT { return Err(ErrorKind::FileTooLarge.into()); }
+        if written == 0 || length.is_some_and(|size| size != written) { return Err(ErrorKind::UnexpectedEof.into()); }
+        Ok(())
+    }).map_err(|e| ApiError::Local(e.to_string()))?;
     Ok(path.to_path_buf())
 }
 
+/// Percent-encodes a query value (RFC 3986 unreserved characters stay).
 fn encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
@@ -431,12 +438,13 @@ mod tests {
     fn config_routes() {
         let (_mock, t) = mock();
         let whole = config(&t).unwrap();
-        assert_eq!(whole["port"], 8317);
+        assert_eq!(whole["config-version"], 8);
+        assert_eq!(whole["server"]["port"], 8317);
         assert_eq!(whole["access"]["api-keys"][0], "k1");
 
         let node = config_path(&t, "/access/").unwrap();
-        assert_eq!(node["path"], "access");
-        assert_eq!(node["value"]["enabled"], true);
+        assert_eq!(node, whole["access"]);
+        assert_eq!(config_path(&t, "server/port").unwrap(), 8317);
 
         let put = config_put(&t, "server", &serde_json::json!({ "port": 9000 })).unwrap();
         assert_eq!(put["path"], "server");
@@ -455,7 +463,8 @@ mod tests {
 
         assert_eq!(ping(&t).unwrap(), "v8.0.0");
         assert_eq!(latest_version(&t).unwrap()["latest-version"], "v8.1.0");
-        assert_eq!(config_path(&t, "a/?x#y").unwrap()["path"], "a/?x#y");
+        assert_eq!(node_path("a/?x#y").unwrap(), "/config/a/%3Fx%23y");
+        assert!(config_path(&t, "missing").is_err());
         assert!(config_delete(&t, "../credentials").is_err());
     }
 
@@ -468,12 +477,14 @@ mod tests {
         assert_eq!(page["next-cursor"], "c8");
 
         let errors = error_logs(&t).unwrap();
-        assert_eq!(errors["lines"][0], "error: boom");
+        assert_eq!(errors["files"][0]["name"], "error-r1.log");
+        let last = logs(&t, Some("c4294967295"), Some(1)).unwrap();
+        assert_eq!(last["next-cursor"], "c4294967296");
 
         assert_eq!(logs_clear(&t).unwrap()["status"], "ok");
 
         let record = request(&t, "r1").unwrap();
-        assert_eq!(record["id"], "r1");
+        assert_eq!(record, "request: r1");
 
         let queue = usage_queue(&t, 4).unwrap();
         assert_eq!(queue.as_array().unwrap().len(), 4);
@@ -481,7 +492,7 @@ mod tests {
         let keys = usage_api_keys(&t).unwrap();
         let sent = request_api_call(&t, &serde_json::json!({ "model": "gemini-3-pro" })).unwrap();
         assert_eq!(sent["body"]["model"], "gemini-3-pro");
-        assert_eq!(keys["keys"][0]["key"], "k1");
+        assert_eq!(keys["demo"]["https://example.com|k1"]["success"], 3);
     }
 
     #[test]
@@ -544,6 +555,22 @@ mod tests {
         assert_eq!(quota["quota"], 10);
 
         assert_eq!(plugin_quota_clear(&t, "p1", "acc 1").unwrap()["cleared"], true);
+    }
+
+    #[test]
+    fn invalid_success_response_does_not_count_as_json() {
+        let (_mock, t) = mock();
+        assert!(matches!(t.get("/test/invalid-json"), Err(ApiError::Invalid(_))));
+    }
+
+    #[test]
+    fn incomplete_update_keeps_the_previous_download() {
+        let server = Mock::start();
+        let path = std::env::temp_dir().join(format!("cliproxy-gui-download-{}", std::process::id()));
+        std::fs::write(&path, "complete").unwrap();
+        assert!(public_download(&format!("{}/test/truncated", server.base()), &path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "complete");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

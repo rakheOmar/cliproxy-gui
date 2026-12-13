@@ -3,7 +3,7 @@
 //! buffer; the app drains the buffer in `poll`.
 
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -44,7 +44,8 @@ impl ServerProcess {
         let config = PathBuf::from("config.yaml");
         let config = if config.is_file() { config } else { path.with_file_name("config.yaml") };
         if !config.is_file() { return Err(crate::t!("server.noConfig").into()); }
-        let mut cmd = Command::new(path);
+        // A bare relative filename otherwise uses PATH instead of the file just checked.
+        let mut cmd = Command::new(path.canonicalize().map_err(|e| e.to_string())?);
         cmd.arg("--config").arg(config).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(windows)]
         {
@@ -68,7 +69,8 @@ impl ServerProcess {
     fn pipe<R: std::io::Read + Send + 'static>(&self, stream: R) {
         let lines = Arc::clone(&self.lines);
         std::thread::spawn(move || {
-            for line in BufReader::new(stream).lines().map_while(Result::ok) {
+            let mut reader = BufReader::new(stream);
+            while let Ok(Some(line)) = read_log_line(&mut reader) {
                 if let Ok(mut l) = lines.lock() {
                     // The tray may keep the process alive with no window to drain it.
                     if l.len() == 2000 { l.pop_front(); }
@@ -80,9 +82,14 @@ impl ServerProcess {
 
     /// Stops the process (kills it if it does not exit on its own).
     pub fn stop(&mut self) {
-        if let Some(mut c) = self.child.take() {
-            let _ = c.kill();
-            let _ = c.wait();
+        if let Some(c) = self.child.as_mut() {
+            // A failed kill can leave a live process; never block the UI waiting for it.
+            if c.kill().is_ok() {
+                let _ = c.wait();
+                self.child = None;
+            } else if matches!(c.try_wait(), Ok(Some(_))) {
+                self.child = None;
+            }
         }
     }
 
@@ -97,6 +104,21 @@ impl ServerProcess {
         }
         true
     }
+}
+
+/// A binary byte or a very long line must not stop the reader draining the child pipe.
+fn read_log_line(reader: &mut impl BufRead) -> std::io::Result<Option<String>> {
+    const LIMIT: u64 = 16 * 1024;
+    let mut bytes = Vec::new();
+    let n = reader.by_ref().take(LIMIT).read_until(b'\n', &mut bytes)?;
+    if n == 0 { return Ok(None); }
+    if bytes.last() == Some(&b'\n') {
+        bytes.pop();
+        if bytes.last() == Some(&b'\r') { bytes.pop(); }
+    } else if n as u64 == LIMIT {
+        reader.skip_until(b'\n')?;
+    }
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
 impl Drop for ServerProcess {
@@ -138,6 +160,17 @@ pub fn locate() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pipe_continues_after_binary_and_oversized_lines() {
+        let mut input = vec![b'x'; 100_000];
+        input.extend_from_slice(b"\n\xff\r\nnext");
+        let mut reader = input.as_slice();
+        assert!(read_log_line(&mut reader).unwrap().unwrap().len() < 100_000);
+        assert_eq!(read_log_line(&mut reader).unwrap().unwrap(), "�");
+        assert_eq!(read_log_line(&mut reader).unwrap().unwrap(), "next");
+        assert!(read_log_line(&mut reader).unwrap().is_none());
+    }
 
     #[test]
     fn drain_keeps_only_recent_output() {
