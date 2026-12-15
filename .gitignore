@@ -1,3 +1,5 @@
 /target
 /shots
 *.bak-*
+/*.png
+/*.txt
