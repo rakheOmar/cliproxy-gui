@@ -6,6 +6,12 @@ CLIProxyAPI turns your CLI AI subscriptions (Claude Code, Codex, Gemini, Antigra
 
 ![Overview](docs/screenshots/overview.png)
 
+## Built with SubQ Savant
+
+I used [SubQ Savant](https://docs.subq.ai/using-the-api/models/#subq-savant-14), a model with a context window of up to 4 million tokens, through OpenCode and the SubQ API. Savant ran the main development thread: it planned the work, delegated implementation tasks, and reviewed the changes in that same thread. That kept the Rust Management API client, background jobs, and Rune desktop UI in view together during review.
+
+Astra helped with UI layout on three occasions. Savant handled the overall implementation and review. The app itself is written in Rust with Rune; Savant was used during development, not as a runtime dependency.
+
 ## Features
 
 **Server & connection**
